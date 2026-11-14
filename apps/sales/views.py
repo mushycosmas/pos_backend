@@ -298,22 +298,66 @@ class SaleViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
 
-        queryset = super().get_queryset()
+        queryset = (
+            Sale.objects
+            .select_related(
+                "branch",
+                "branch__company",
+                "customer",
+                "created_by",
+                "payment_method",
+            )
+            .prefetch_related("items__product")
+        )
+
+        # -------------------------------------------------
+        # SELECTED COMPANY
+        # -------------------------------------------------
+
+        company_id = self.request.query_params.get("company")
+
+        if not company_id:
+            return queryset.none()
+
+        try:
+            company_id = int(company_id)
+        except (TypeError, ValueError):
+            raise ValidationError({
+                "company": "Invalid company ID."
+            })
+
+        # -------------------------------------------------
+        # COMPANY FILTER
+        # -------------------------------------------------
+
+        queryset = queryset.filter(
+            branch__company_id=company_id
+        )
+
+        # -------------------------------------------------
+        # CASHIER FILTER
+        # -------------------------------------------------
 
         if self.is_cashier():
-
             queryset = queryset.filter(
                 created_by=self.request.user
             )
 
+        # -------------------------------------------------
+        # DATE FILTER
+        # -------------------------------------------------
+
         queryset = self.apply_date_filters(queryset)
+
+        # -------------------------------------------------
+        # PAYMENT STATUS
+        # -------------------------------------------------
 
         queryset = self.apply_payment_status_filter(
             queryset
         )
 
         return queryset
-
     # =====================================================
     # RETRIEVE
     # =====================================================
