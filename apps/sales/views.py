@@ -1,3 +1,4 @@
+
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 from io import BytesIO
@@ -14,11 +15,12 @@ from django_filters.rest_framework import DjangoFilterBackend
 
 from rest_framework import filters, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
-from rest_framework.exceptions import ValidationError
 
 from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import mm
@@ -48,22 +50,6 @@ from apps.inventory.models import Stock, StockMovement
 class SaleViewSet(viewsets.ModelViewSet):
 
     permission_classes = [IsAuthenticated]
-
-    queryset = (
-        Sale.objects
-        .select_related(
-            "branch",
-            "customer",
-            "created_by",
-            "payment_method",
-        )
-        .prefetch_related("items__product")
-        .all()
-    )
-
-    # =====================================================
-    # FILTERING / SEARCH / ORDERING
-    # =====================================================
 
     filter_backends = [
         DjangoFilterBackend,
@@ -102,7 +88,7 @@ class SaleViewSet(viewsets.ModelViewSet):
     ordering = ["-created_at"]
 
     # =====================================================
-    # SERIALIZER
+    # SERIALIZERS
     # =====================================================
 
     def get_serializer_class(self):
@@ -156,6 +142,39 @@ class SaleViewSet(viewsets.ModelViewSet):
         return False
 
     # =====================================================
+    # QUERY PARAMETER VALIDATION
+    # =====================================================
+
+    def get_integer_param(self, name, aliases=None):
+
+        params = self.request.query_params
+
+        value = params.get(name)
+
+        if not value and aliases:
+            for alias in aliases:
+                value = params.get(alias)
+                if value:
+                    break
+
+        if not value:
+            return None
+
+        try:
+            value = int(value)
+
+            if value <= 0:
+                raise ValueError
+
+            return value
+
+        except (TypeError, ValueError):
+
+            raise ValidationError({
+                name: "A valid positive integer is required."
+            })
+
+    # =====================================================
     # DATE FILTERS
     # =====================================================
 
@@ -180,12 +199,12 @@ class SaleViewSet(viewsets.ModelViewSet):
 
         if date_from and not parsed_from:
             raise ValidationError({
-                "date_from": "Invalid start date. Use YYYY-MM-DD."
+                "date_from": "Invalid date. Use YYYY-MM-DD."
             })
 
         if date_to and not parsed_to:
             raise ValidationError({
-                "date_to": "Invalid end date. Use YYYY-MM-DD."
+                "date_to": "Invalid date. Use YYYY-MM-DD."
             })
 
         if parsed_from and parsed_to and parsed_from > parsed_to:
@@ -224,9 +243,7 @@ class SaleViewSet(viewsets.ModelViewSet):
 
         if date_from:
 
-            start_datetime = self.make_date_boundary(
-                date_from
-            )
+            start_datetime = self.make_date_boundary(date_from)
 
             queryset = queryset.filter(
                 created_at__gte=start_datetime
@@ -236,9 +253,7 @@ class SaleViewSet(viewsets.ModelViewSet):
 
             next_day = date_to + timedelta(days=1)
 
-            end_datetime = self.make_date_boundary(
-                next_day
-            )
+            end_datetime = self.make_date_boundary(next_day)
 
             queryset = queryset.filter(
                 created_at__lt=end_datetime
@@ -293,7 +308,7 @@ class SaleViewSet(viewsets.ModelViewSet):
         return queryset
 
     # =====================================================
-    # QUERYSET
+    # MAIN QUERYSET
     # =====================================================
 
     def get_queryset(self):
@@ -307,38 +322,49 @@ class SaleViewSet(viewsets.ModelViewSet):
                 "created_by",
                 "payment_method",
             )
-            .prefetch_related("items__product")
+            .prefetch_related(
+                "items__product",
+            )
         )
-
-        # -------------------------------------------------
-        # SELECTED COMPANY
-        # -------------------------------------------------
-
-        company_id = self.request.query_params.get("company")
-
-        if not company_id:
-            return queryset.none()
-
-        try:
-            company_id = int(company_id)
-        except (TypeError, ValueError):
-            raise ValidationError({
-                "company": "Invalid company ID."
-            })
 
         # -------------------------------------------------
         # COMPANY FILTER
         # -------------------------------------------------
 
-        queryset = queryset.filter(
-            branch__company_id=company_id
-        )
+        company_id = self.get_integer_param("company")
 
         # -------------------------------------------------
-        # CASHIER FILTER
+        # BRANCH FILTER
+        # -------------------------------------------------
+
+        branch_id = self.get_integer_param(
+            "branch",
+            aliases=["branch_id"],
+        )
+
+        # Do not return sales from every company or branch
+        # when the frontend has not selected a branch/company.
+        if not company_id and not branch_id:
+            return queryset.none()
+
+        if company_id:
+
+            queryset = queryset.filter(
+                branch__company_id=company_id
+            )
+
+        if branch_id:
+
+            queryset = queryset.filter(
+                branch_id=branch_id
+            )
+
+        # -------------------------------------------------
+        # CASHIER RESTRICTION
         # -------------------------------------------------
 
         if self.is_cashier():
+
             queryset = queryset.filter(
                 created_by=self.request.user
             )
@@ -353,13 +379,52 @@ class SaleViewSet(viewsets.ModelViewSet):
         # PAYMENT STATUS
         # -------------------------------------------------
 
-        queryset = self.apply_payment_status_filter(
-            queryset
+        queryset = self.apply_payment_status_filter(queryset)
+
+        # -------------------------------------------------
+        # RECENT SALES FIRST
+        # -------------------------------------------------
+
+        return queryset.order_by("-created_at", "-id")
+
+    # =====================================================
+    # LIST SALES
+    # =====================================================
+
+    def list(self, request, *args, **kwargs):
+
+        queryset = self.filter_queryset(
+            self.get_queryset()
         )
 
-        return queryset
+        page = self.paginate_queryset(queryset)
+
+        if page is not None:
+
+            serializer = SaleListSerializer(
+                page,
+                many=True,
+                context=self.get_serializer_context(),
+            )
+
+            return self.get_paginated_response(
+                serializer.data
+            )
+
+        serializer = SaleListSerializer(
+            queryset,
+            many=True,
+            context=self.get_serializer_context(),
+        )
+
+        return Response({
+            "success": True,
+            "count": queryset.count(),
+            "results": serializer.data,
+        })
+
     # =====================================================
-    # RETRIEVE
+    # DISABLE DIRECT RETRIEVE
     # =====================================================
 
     def retrieve(self, request, *args, **kwargs):
@@ -379,7 +444,7 @@ class SaleViewSet(viewsets.ModelViewSet):
     @transaction.atomic
     def create(self, request, *args, **kwargs):
 
-        serializer = self.get_serializer(
+        serializer = SaleCreateSerializer(
             data=request.data,
             context={
                 **self.get_serializer_context(),
@@ -391,17 +456,37 @@ class SaleViewSet(viewsets.ModelViewSet):
 
         sale = serializer.save()
 
+        response_serializer = SaleDetailSerializer(
+            sale,
+            context=self.get_serializer_context(),
+        )
+
         return Response(
             {
                 "success": True,
                 "message": "Sale completed successfully.",
-                "data": SaleDetailSerializer(
-                    sale,
-                    context=self.get_serializer_context(),
-                ).data,
+                "data": response_serializer.data,
             },
             status=status.HTTP_201_CREATED,
         )
+
+    # =====================================================
+    # UPDATE SALE
+    # =====================================================
+
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+
+        return super().update(request, *args, **kwargs)
+
+    # =====================================================
+    # PARTIAL UPDATE SALE
+    # =====================================================
+
+    @transaction.atomic
+    def partial_update(self, request, *args, **kwargs):
+
+        return super().partial_update(request, *args, **kwargs)
 
     # =====================================================
     # CANCEL SALE
@@ -413,6 +498,13 @@ class SaleViewSet(viewsets.ModelViewSet):
 
         sale = self.get_object()
 
+        # Lock the sale row during cancellation.
+        sale = (
+            Sale.objects
+            .select_for_update()
+            .get(pk=sale.pk)
+        )
+
         if sale.status == "CANCELLED":
 
             return Response(
@@ -423,10 +515,10 @@ class SaleViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        serializer = self.get_serializer(
+        serializer = SaleCancelSerializer(
             data=request.data,
             context={
-                "request": request,
+                **self.get_serializer_context(),
                 "sale": sale,
             },
         )
@@ -439,7 +531,11 @@ class SaleViewSet(viewsets.ModelViewSet):
         # RESTORE STOCK
         # -------------------------------------------------
 
-        sale_items = sale.items.select_related("product").all()
+        sale_items = (
+            sale.items
+            .select_related("product")
+            .all()
+        )
 
         for item in sale_items:
 
@@ -456,9 +552,12 @@ class SaleViewSet(viewsets.ModelViewSet):
             if stock:
 
                 old_quantity = stock.quantity
+
                 stock.quantity += item.quantity
 
-                stock.save(update_fields=["quantity"])
+                stock.save(
+                    update_fields=["quantity"]
+                )
 
             else:
 
@@ -502,7 +601,9 @@ class SaleViewSet(viewsets.ModelViewSet):
             else cancellation_note
         )
 
-        sale.save(update_fields=["status", "notes"])
+        sale.save(
+            update_fields=["status", "notes"]
+        )
 
         # -------------------------------------------------
         # CANCEL RELATED PAYMENTS
@@ -510,7 +611,11 @@ class SaleViewSet(viewsets.ModelViewSet):
 
         from apps.payments.models import Payment
 
-        Payment.objects.filter(sale=sale).update(
+        Payment.objects.filter(
+            sale=sale
+        ).exclude(
+            status="CANCELLED"
+        ).update(
             status="CANCELLED"
         )
 
@@ -535,7 +640,7 @@ class SaleViewSet(viewsets.ModelViewSet):
 
         sale = self.get_object()
 
-        serializer = self.get_serializer(
+        serializer = SaleReceiptSerializer(
             sale,
             context=self.get_serializer_context(),
         )
@@ -570,10 +675,19 @@ class SaleViewSet(viewsets.ModelViewSet):
             total_discount=Sum("discount"),
         )
 
-        total_sales = summary["total_sales"] or Decimal("0.00")
+        total_sales = (
+            summary["total_sales"] or Decimal("0.00")
+        )
+
         total_orders = summary["total_orders"] or 0
-        total_tax = summary["total_tax"] or Decimal("0.00")
-        total_discount = summary["total_discount"] or Decimal("0.00")
+
+        total_tax = (
+            summary["total_tax"] or Decimal("0.00")
+        )
+
+        total_discount = (
+            summary["total_discount"] or Decimal("0.00")
+        )
 
         average_order_value = (
             total_sales / total_orders
@@ -692,7 +806,9 @@ class SaleViewSet(viewsets.ModelViewSet):
                 "data": {
                     "total_sales": float(total_sales),
                     "total_orders": int(total_orders),
-                    "average_order_value": float(average_order_value),
+                    "average_order_value": float(
+                        average_order_value
+                    ),
                     "total_tax": float(total_tax),
                     "total_discount": float(total_discount),
                     "top_products": list(top_products),
@@ -715,291 +831,194 @@ class SaleViewSet(viewsets.ModelViewSet):
     )
     def export_pdf(self, request):
 
-        # -------------------------------------------------
-        # VALIDATE DATE FILTERS
-        # -------------------------------------------------
-
-        date_from, date_to = self.get_date_filters()
-
-        if not date_from and not date_to:
-
-            return Response(
-                {
-                    "success": False,
-                    "message": "Please provide at least one date filter.",
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        # -------------------------------------------------
-        # GET FILTERED SALES
-        # -------------------------------------------------
-
-        sales = list(
-            self.filter_queryset(
-                self.get_queryset()
-            ).order_by("-created_at")
+        queryset = self.filter_queryset(
+            self.get_queryset()
         )
 
-        # -------------------------------------------------
-        # PDF CONFIGURATION
-        # -------------------------------------------------
+        sales = queryset.order_by(
+            "-created_at",
+            "-id",
+        )
 
         buffer = BytesIO()
 
-        page_size = landscape(A4)
-
         document = SimpleDocTemplate(
             buffer,
-            pagesize=page_size,
-            rightMargin=10 * mm,
-            leftMargin=10 * mm,
+            pagesize=landscape(A4),
+            rightMargin=12 * mm,
+            leftMargin=12 * mm,
             topMargin=12 * mm,
-            bottomMargin=15 * mm,
+            bottomMargin=12 * mm,
         )
 
         styles = getSampleStyleSheet()
 
         title_style = ParagraphStyle(
-            "SalesReportTitle",
+            "SalesTitle",
             parent=styles["Title"],
-            fontSize=18,
-            alignment=1,
-            spaceAfter=6,
+            fontSize=16,
+            leading=20,
+            alignment=TA_CENTER,
+            spaceAfter=5,
         )
 
-        normal_style = ParagraphStyle(
-            "SalesReportNormal",
+        subtitle_style = ParagraphStyle(
+            "SalesSubtitle",
             parent=styles["Normal"],
-            fontSize=8,
+            fontSize=9,
+            leading=12,
+            alignment=TA_CENTER,
+            textColor=colors.grey,
         )
 
-        # Product names can be longer, so use a wrapping style.
-        product_style = ParagraphStyle(
-            "SalesReportProducts",
+        cell_style = ParagraphStyle(
+            "SalesCell",
             parent=styles["Normal"],
             fontSize=7,
             leading=9,
+            alignment=TA_LEFT,
             wordWrap="CJK",
         )
 
-        elements = []
+        right_cell_style = ParagraphStyle(
+            "SalesRightCell",
+            parent=cell_style,
+            alignment=TA_RIGHT,
+        )
 
-        # -------------------------------------------------
-        # REPORT HEADER
-        # -------------------------------------------------
+        elements = []
 
         elements.append(
             Paragraph("SALES REPORT", title_style)
         )
 
-        period = (
-            f"{date_from.isoformat() if date_from else 'Beginning'} "
-            f"to "
-            f"{date_to.isoformat() if date_to else 'Present'}"
-        )
+        generated_at = timezone.localtime(
+            timezone.now()
+        ).strftime("%d %B %Y %H:%M")
+
+        date_from, date_to = self.get_date_filters()
+
+        period = "All available dates"
+
+        if date_from and date_to:
+            period = f"{date_from} to {date_to}"
+        elif date_from:
+            period = f"From {date_from}"
+        elif date_to:
+            period = f"Until {date_to}"
 
         elements.append(
             Paragraph(
-                f"<b>Reporting Period:</b> {period}",
-                normal_style,
-            )
-        )
-
-        generated_at = (
-            timezone.localtime()
-            if settings.USE_TZ
-            else timezone.now()
-        )
-
-        elements.append(
-            Paragraph(
-                f"<b>Generated:</b> "
-                f"{generated_at.strftime('%d-%m-%Y %H:%M')}",
-                normal_style,
-            )
-        )
-
-        elements.append(
-            Paragraph(
-                f"<b>Total Transactions:</b> {len(sales)}",
-                normal_style,
+                f"Period: {escape(period)} | "
+                f"Generated: {escape(generated_at)}",
+                subtitle_style,
             )
         )
 
         elements.append(Spacer(1, 8 * mm))
 
-        # -------------------------------------------------
-        # TABLE HEADER - INCLUDING PRODUCT NAMES
-        # -------------------------------------------------
-
-        table_data = [[
+        headers = [
             "Date",
             "Invoice",
             "Customer",
-            "Products",
             "Branch",
-            "Sold By",
-            "Payment",
-            "Status",
-            "Subtotal",
-            "Discount",
             "Total",
-        ]]
+            "Paid",
+            "Balance",
+            "Status",
+        ]
 
-        completed_count = 0
-        cancelled_count = 0
+        table_data = [headers]
 
-        completed_subtotal = Decimal("0.00")
-        completed_discount = Decimal("0.00")
-        completed_total = Decimal("0.00")
-
-        # -------------------------------------------------
-        # BUILD SALES ROWS
-        # -------------------------------------------------
+        total_amount = Decimal("0.00")
+        total_paid = Decimal("0.00")
+        total_balance = Decimal("0.00")
 
         for sale in sales:
-
-            customer = (
-                getattr(sale.customer, "name", None)
-                if sale.customer
-                else None
-            ) or getattr(sale, "customer_name", None) or "Walk-in Customer"
-
-            branch = (
-                getattr(sale.branch, "name", "N/A")
-                if sale.branch
-                else "N/A"
-            )
-
-            created_by = sale.created_by
-
-            sold_by = (
-                created_by.get_full_name() or created_by.username
-                if created_by
-                else "N/A"
-            )
-
-            payment_method = (
-                getattr(sale.payment_method, "name", None)
-                or str(sale.payment_method)
-                if sale.payment_method
-                else "N/A"
-            )
-
-            subtotal = Decimal(str(sale.subtotal or 0))
-            discount = Decimal(str(sale.discount or 0))
-            total = Decimal(str(sale.total or 0))
-
-            if sale.status == "COMPLETED":
-
-                completed_count += 1
-                completed_subtotal += subtotal
-                completed_discount += discount
-                completed_total += total
-
-            elif sale.status == "CANCELLED":
-
-                cancelled_count += 1
-
-            # -------------------------------------------------
-            # GET ALL PRODUCT NAMES FOR THIS SALE
-            # -------------------------------------------------
-
-            sale_items = sale.items.all()
-
-            product_names = []
-
-            for item in sale_items:
-
-                product_name = (
-                    getattr(item.product, "name", None)
-                    if item.product
-                    else None
-                )
-
-                if product_name:
-                    product_names.append(str(product_name))
-                else:
-                    product_names.append("Unknown Product")
-
-            if product_names:
-
-                products_html = "<br/>".join(
-                    escape(name)
-                    for name in product_names
-                )
-
-                products_cell = Paragraph(
-                    products_html,
-                    product_style,
-                )
-
-            else:
-
-                products_cell = Paragraph(
-                    "No products",
-                    product_style,
-                )
-
-            # -------------------------------------------------
-            # DATE
-            # -------------------------------------------------
 
             created_at = sale.created_at
 
             if created_at and settings.USE_TZ:
                 created_at = timezone.localtime(created_at)
 
-            formatted_date = (
-                created_at.strftime("%d-%m-%Y %H:%M")
+            sale_date = (
+                created_at.strftime("%d/%m/%Y %H:%M")
                 if created_at
-                else "N/A"
+                else "-"
             )
 
-            # -------------------------------------------------
-            # APPEND SALE ROW
-            # -------------------------------------------------
+            invoice = escape(
+                str(sale.invoice_number or "-")
+            )
+
+            customer = (
+                getattr(sale, "customer_name", None)
+                or getattr(sale.customer, "name", None)
+                if sale.customer
+                else getattr(sale, "customer_name", None)
+            )
+
+            customer = escape(str(customer or "Walk-in Customer"))
+
+            branch_name = escape(
+                str(sale.branch)
+            )
+
+            total = sale.total or Decimal("0.00")
+            paid = sale.amount_paid or Decimal("0.00")
+            balance = max(total - paid, Decimal("0.00"))
+
+            total_amount += total
+            total_paid += paid
+            total_balance += balance
 
             table_data.append([
-                formatted_date,
-                str(sale.invoice_number or "N/A"),
+                Paragraph(escape(sale_date), cell_style),
+                Paragraph(invoice, cell_style),
+                Paragraph(customer, cell_style),
+                Paragraph(branch_name, cell_style),
+                Paragraph(f"{total:,.2f}", right_cell_style),
+                Paragraph(f"{paid:,.2f}", right_cell_style),
+                Paragraph(f"{balance:,.2f}", right_cell_style),
                 Paragraph(
-                    escape(str(customer)[:60]),
-                    product_style,
+                    escape(str(sale.status or "-")),
+                    cell_style,
                 ),
-                products_cell,
-                str(branch)[:25],
-                str(sold_by)[:25],
-                str(payment_method)[:20],
-                str(sale.status or "N/A"),
-                f"{subtotal:,.2f}",
-                f"{discount:,.2f}",
-                f"{total:,.2f}",
             ])
 
-        # -------------------------------------------------
-        # SALES TABLE
-        # -------------------------------------------------
-
-        col_widths = [
-            26 * mm,  # Date
-            21 * mm,  # Invoice
-            29 * mm,  # Customer
-            48 * mm,  # Products
-            22 * mm,  # Branch
-            22 * mm,  # Sold By
-            18 * mm,  # Payment
-            18 * mm,  # Status
-            22 * mm,  # Subtotal
-            22 * mm,  # Discount
-            22 * mm,  # Total
-        ]
+        table_data.append([
+            Paragraph("<b>TOTAL</b>", cell_style),
+            "",
+            "",
+            "",
+            Paragraph(
+                f"<b>{total_amount:,.2f}</b>",
+                right_cell_style,
+            ),
+            Paragraph(
+                f"<b>{total_paid:,.2f}</b>",
+                right_cell_style,
+            ),
+            Paragraph(
+                f"<b>{total_balance:,.2f}</b>",
+                right_cell_style,
+            ),
+            "",
+        ])
 
         sales_table = Table(
             table_data,
-            colWidths=col_widths,
             repeatRows=1,
+            colWidths=[
+                30 * mm,
+                35 * mm,
+                40 * mm,
+                35 * mm,
+                27 * mm,
+                27 * mm,
+                27 * mm,
+                22 * mm,
+            ],
         )
 
         sales_table.setStyle(
@@ -1008,7 +1027,7 @@ class SaleViewSet(viewsets.ModelViewSet):
                     "BACKGROUND",
                     (0, 0),
                     (-1, 0),
-                    colors.HexColor("#1F2937"),
+                    colors.HexColor("#243447"),
                 ),
                 (
                     "TEXTCOLOR",
@@ -1025,217 +1044,87 @@ class SaleViewSet(viewsets.ModelViewSet):
                 (
                     "FONTSIZE",
                     (0, 0),
-                    (-1, -1),
-                    7,
+                    (-1, 0),
+                    8,
                 ),
                 (
                     "ALIGN",
-                    (8, 1),
-                    (-1, -1),
+                    (4, 1),
+                    (6, -1),
                     "RIGHT",
+                ),
+                (
+                    "VALIGN",
+                    (0, 0),
+                    (-1, -1),
+                    "MIDDLE",
                 ),
                 (
                     "GRID",
                     (0, 0),
                     (-1, -1),
                     0.3,
-                    colors.grey,
-                ),
-                (
-                    "VALIGN",
-                    (0, 0),
-                    (-1, -1),
-                    "TOP",
+                    colors.HexColor("#CCCCCC"),
                 ),
                 (
                     "ROWBACKGROUNDS",
                     (0, 1),
-                    (-1, -1),
+                    (-1, -2),
                     [
                         colors.white,
-                        colors.HexColor("#F3F4F6"),
+                        colors.HexColor("#F5F7FA"),
                     ],
+                ),
+                (
+                    "BACKGROUND",
+                    (0, -1),
+                    (-1, -1),
+                    colors.HexColor("#E8EDF2"),
+                ),
+                (
+                    "FONTNAME",
+                    (0, -1),
+                    (-1, -1),
+                    "Helvetica-Bold",
                 ),
                 (
                     "TOPPADDING",
                     (0, 0),
                     (-1, -1),
-                    5,
+                    6,
                 ),
                 (
                     "BOTTOMPADDING",
                     (0, 0),
                     (-1, -1),
-                    5,
-                ),
-                (
-                    "LEFTPADDING",
-                    (0, 0),
-                    (-1, -1),
-                    4,
-                ),
-                (
-                    "RIGHTPADDING",
-                    (0, 0),
-                    (-1, -1),
-                    4,
+                    6,
                 ),
             ])
         )
 
         elements.append(sales_table)
 
-        # -------------------------------------------------
-        # FINANCIAL SUMMARY
-        # -------------------------------------------------
-
-        elements.append(Spacer(1, 10 * mm))
+        elements.append(Spacer(1, 5 * mm))
 
         elements.append(
             Paragraph(
-                "FINANCIAL SUMMARY",
-                styles["Heading2"],
+                f"Total transactions: {sales.count()}",
+                styles["Normal"],
             )
         )
 
-        summary_data = [
-            ["Metric", "Amount / Count"],
-            ["Completed Transactions", str(completed_count)],
-            ["Cancelled Transactions", str(cancelled_count)],
-            [
-                "Completed Sales Subtotal",
-                f"TSh {completed_subtotal:,.2f}",
-            ],
-            [
-                "Completed Sales Discount",
-                f"TSh {completed_discount:,.2f}",
-            ],
-            [
-                "Completed Sales Total",
-                f"TSh {completed_total:,.2f}",
-            ],
-        ]
+        document.build(elements)
 
-        summary_table = Table(
-            summary_data,
-            colWidths=[85 * mm, 65 * mm],
-        )
-
-        summary_table.setStyle(
-            TableStyle([
-                (
-                    "BACKGROUND",
-                    (0, 0),
-                    (-1, 0),
-                    colors.HexColor("#1F2937"),
-                ),
-                (
-                    "TEXTCOLOR",
-                    (0, 0),
-                    (-1, 0),
-                    colors.white,
-                ),
-                (
-                    "FONTNAME",
-                    (0, 0),
-                    (-1, 0),
-                    "Helvetica-Bold",
-                ),
-                (
-                    "GRID",
-                    (0, 0),
-                    (-1, -1),
-                    0.4,
-                    colors.grey,
-                ),
-                (
-                    "ALIGN",
-                    (1, 1),
-                    (1, -1),
-                    "RIGHT",
-                ),
-                (
-                    "FONTSIZE",
-                    (0, 0),
-                    (-1, -1),
-                    9,
-                ),
-                (
-                    "LEFTPADDING",
-                    (0, 0),
-                    (-1, -1),
-                    6,
-                ),
-                (
-                    "RIGHTPADDING",
-                    (0, 0),
-                    (-1, -1),
-                    6,
-                ),
-                (
-                    "TOPPADDING",
-                    (0, 0),
-                    (-1, -1),
-                    6,
-                ),
-                (
-                    "BOTTOMPADDING",
-                    (0, 0),
-                    (-1, -1),
-                    6,
-                ),
-            ])
-        )
-
-        elements.append(summary_table)
-
-        # -------------------------------------------------
-        # PAGE FOOTER
-        # -------------------------------------------------
-
-        def add_page_number(canvas, doc):
-
-            canvas.saveState()
-
-            canvas.setFont("Helvetica", 8)
-
-            canvas.drawRightString(
-                page_size[0] - 10 * mm,
-                7 * mm,
-                f"Page {doc.page}",
-            )
-
-            canvas.restoreState()
-
-        # -------------------------------------------------
-        # GENERATE PDF
-        # -------------------------------------------------
-
-        document.build(
-            elements,
-            onFirstPage=add_page_number,
-            onLaterPages=add_page_number,
-        )
-
-        buffer.seek(0)
-
-        filename = (
-            f"Sales_Report_"
-            f"{date_from.isoformat() if date_from else 'all'}_to_"
-            f"{date_to.isoformat() if date_to else 'all'}.pdf"
-        )
-
-        # -------------------------------------------------
-        # STREAM PDF IN BROWSER
-        # -------------------------------------------------
+        pdf = buffer.getvalue()
+        buffer.close()
 
         response = HttpResponse(
-            buffer.getvalue(),
+            pdf,
             content_type="application/pdf",
         )
 
         response["Content-Disposition"] = (
-            f'inline; filename="{filename}"'
+            'attachment; filename="sales_report.pdf"'
         )
 
         return response
