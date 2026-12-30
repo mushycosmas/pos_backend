@@ -2,8 +2,9 @@
 from io import BytesIO
 from datetime import datetime, time, timedelta
 from decimal import Decimal
+from xml.sax.saxutils import escape
 
-from django.db.models import Sum, Count, Q
+from django.db.models import Sum, Count, Q, F as models_f
 from django.http import HttpResponse
 from django.utils import timezone
 
@@ -13,13 +14,22 @@ from rest_framework.response import Response
 from rest_framework import status
 
 from openpyxl import Workbook
-from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.styles import (
+    Font,
+    PatternFill,
+    Alignment,
+    Border,
+    Side,
+)
 from openpyxl.utils import get_column_letter
 
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
 from reportlab.lib.pagesizes import A4, landscape
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.styles import (
+    getSampleStyleSheet,
+    ParagraphStyle,
+)
 from reportlab.lib.units import mm
 from reportlab.platypus import (
     SimpleDocTemplate,
@@ -121,7 +131,9 @@ class InventoryReportService:
             if movement_type not in valid_movement_types:
                 return None, {
                     "error": "Invalid movement_type.",
-                    "valid_types": list(valid_movement_types.keys()),
+                    "valid_types": list(
+                        valid_movement_types.keys()
+                    ),
                 }
 
         return {
@@ -249,16 +261,13 @@ class InventoryReportService:
                     movement_total["total_quantity"] or 0
                 ),
             },
-            "branch": stocks.first().branch if stocks.exists() else None,
+            "branch": (
+                stocks.first().branch
+                if stocks.exists()
+                else None
+            ),
             "filters": filters,
         }
-
-
-# ============================================================
-# DJANGO ORM EXPRESSION
-# ============================================================
-
-from django.db.models import F as models_f
 
 
 # ============================================================
@@ -315,6 +324,42 @@ def get_report_filename(extension):
     )
 
     return f"inventory_report_{timestamp}.{extension}"
+
+
+# ============================================================
+# PDF TEXT HELPERS
+# ============================================================
+
+def pdf_cell(value, style=None):
+    """
+    Convert text into a wrapping PDF table cell.
+
+    Handles:
+        Long product names
+        Long SKUs
+        Long categories
+        Long references
+        Long usernames
+        Special HTML characters
+    """
+
+    if value is None:
+        value = ""
+
+    value = escape(str(value))
+
+    return Paragraph(
+        value,
+        style or ParagraphStyle(
+            "InventoryCell",
+            fontName="Helvetica",
+            fontSize=6.5,
+            leading=8,
+            alignment=TA_LEFT,
+            wordWrap="CJK",
+            splitLongWords=1,
+        )
+    )
 
 
 # ============================================================
@@ -387,10 +432,8 @@ class InventoryJSONReportView(BaseInventoryReportView):
                 "id": movement.id,
                 "product_id": movement.product_id,
                 "product_name": movement.product.name,
-                "product_sku": get_product_sku(
-                    type("StockProduct", (), {
-                        "product": movement.product
-                    })()
+                "product_sku": (
+                    getattr(movement.product, "sku", "") or ""
                 ),
                 "branch_id": movement.branch_id,
                 "branch_name": movement.branch.name,
@@ -434,13 +477,17 @@ class InventoryPDFReportView(BaseInventoryReportView):
         document = SimpleDocTemplate(
             buffer,
             pagesize=landscape(A4),
-            rightMargin=12 * mm,
-            leftMargin=12 * mm,
+            rightMargin=10 * mm,
+            leftMargin=10 * mm,
             topMargin=12 * mm,
             bottomMargin=12 * mm,
         )
 
         styles = getSampleStyleSheet()
+
+        # ----------------------------------------------------
+        # PDF STYLES
+        # ----------------------------------------------------
 
         title_style = ParagraphStyle(
             "InventoryTitle",
@@ -456,6 +503,7 @@ class InventoryPDFReportView(BaseInventoryReportView):
             parent=styles["Normal"],
             alignment=TA_CENTER,
             fontSize=9,
+            leading=12,
             textColor=colors.grey,
             spaceAfter=12,
         )
@@ -469,7 +517,45 @@ class InventoryPDFReportView(BaseInventoryReportView):
             spaceAfter=6,
         )
 
+        pdf_cell_style = ParagraphStyle(
+            "InventoryTableCell",
+            parent=styles["Normal"],
+            fontName="Helvetica",
+            fontSize=6.5,
+            leading=8,
+            alignment=TA_LEFT,
+            wordWrap="CJK",
+            splitLongWords=1,
+        )
+
+        pdf_header_style = ParagraphStyle(
+            "InventoryTableHeader",
+            parent=styles["Normal"],
+            fontName="Helvetica-Bold",
+            fontSize=7,
+            leading=8,
+            alignment=TA_CENTER,
+            textColor=colors.white,
+            wordWrap="CJK",
+            splitLongWords=1,
+        )
+
+        pdf_small_style = ParagraphStyle(
+            "InventorySmallCell",
+            parent=styles["Normal"],
+            fontName="Helvetica",
+            fontSize=6,
+            leading=7,
+            alignment=TA_LEFT,
+            wordWrap="CJK",
+            splitLongWords=1,
+        )
+
         story = []
+
+        # ----------------------------------------------------
+        # REPORT TITLE
+        # ----------------------------------------------------
 
         story.append(
             Paragraph(
@@ -491,13 +577,16 @@ class InventoryPDFReportView(BaseInventoryReportView):
 
         story.append(
             Paragraph(
-                f"Branch: {branch_name} | "
+                f"Branch: {escape(str(branch_name))} | "
                 f"Generated: {generated_at}",
                 subtitle_style
             )
         )
 
-        # Report filters.
+        # ----------------------------------------------------
+        # REPORT FILTERS
+        # ----------------------------------------------------
+
         filter_parts = []
 
         if report["filters"]["from_date"]:
@@ -518,12 +607,15 @@ class InventoryPDFReportView(BaseInventoryReportView):
         if filter_parts:
             story.append(
                 Paragraph(
-                    " | ".join(filter_parts),
+                    escape(" | ".join(filter_parts)),
                     subtitle_style
                 )
             )
 
-        # Summary.
+        # ----------------------------------------------------
+        # INVENTORY SUMMARY
+        # ----------------------------------------------------
+
         story.append(
             Paragraph(
                 "Inventory Summary",
@@ -553,7 +645,11 @@ class InventoryPDFReportView(BaseInventoryReportView):
 
         summary_table = Table(
             summary_data,
-            colWidths=[85 * mm, 45 * mm]
+            colWidths=[
+                85 * mm,
+                45 * mm
+            ],
+            repeatRows=1,
         )
 
         summary_table.setStyle(
@@ -570,17 +666,46 @@ class InventoryPDFReportView(BaseInventoryReportView):
                     (-1, 0),
                     colors.white
                 ),
-                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("GRID", (0, 0), (-1, -1), 0.4, colors.grey),
-                ("FONTSIZE", (0, 0), (-1, -1), 8),
-                ("PADDING", (0, 0), (-1, -1), 6),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                (
+                    "FONTNAME",
+                    (0, 0),
+                    (-1, 0),
+                    "Helvetica-Bold"
+                ),
+                (
+                    "GRID",
+                    (0, 0),
+                    (-1, -1),
+                    0.4,
+                    colors.grey
+                ),
+                (
+                    "FONTSIZE",
+                    (0, 0),
+                    (-1, -1),
+                    8
+                ),
+                (
+                    "PADDING",
+                    (0, 0),
+                    (-1, -1),
+                    6
+                ),
+                (
+                    "VALIGN",
+                    (0, 0),
+                    (-1, -1),
+                    "MIDDLE"
+                ),
             ])
         )
 
         story.append(summary_table)
 
-        # Stock details.
+        # ----------------------------------------------------
+        # STOCK DETAILS
+        # ----------------------------------------------------
+
         story.append(
             Paragraph(
                 "Stock Details",
@@ -589,61 +714,75 @@ class InventoryPDFReportView(BaseInventoryReportView):
         )
 
         stock_data = [[
-            "Product",
-            "SKU",
-            "Category",
-            "Quantity",
-            "Reserved",
-            "Available",
-            "Min",
-            "Cost Price",
-            "Selling Price",
-            "Status",
+            pdf_cell("Product", pdf_header_style),
+            pdf_cell("SKU", pdf_header_style),
+            pdf_cell("Category", pdf_header_style),
+            pdf_cell("Quantity", pdf_header_style),
+            pdf_cell("Reserved", pdf_header_style),
+            pdf_cell("Available", pdf_header_style),
+            pdf_cell("Min", pdf_header_style),
+            pdf_cell("Cost Price", pdf_header_style),
+            pdf_cell("Selling Price", pdf_header_style),
+            pdf_cell("Status", pdf_header_style),
         ]]
 
         for stock in report["stocks"]:
             stock_data.append([
-                str(stock.product.name),
-                get_product_sku(stock),
-                get_product_category(stock),
+                pdf_cell(
+                    stock.product.name,
+                    pdf_cell_style
+                ),
+                pdf_cell(
+                    get_product_sku(stock),
+                    pdf_cell_style
+                ),
+                pdf_cell(
+                    get_product_category(stock),
+                    pdf_cell_style
+                ),
                 stock.quantity,
                 stock.reserved_quantity,
                 stock.available_quantity,
                 stock.min_quantity,
-                str(get_product_cost(stock)),
-                str(get_product_selling_price(stock)),
-                get_stock_status(stock),
+                pdf_cell(
+                    get_product_cost(stock),
+                    pdf_cell_style
+                ),
+                pdf_cell(
+                    get_product_selling_price(stock),
+                    pdf_cell_style
+                ),
+                pdf_cell(
+                    get_stock_status(stock),
+                    pdf_cell_style
+                ),
             ])
 
         if len(stock_data) == 1:
             stock_data.append([
-                "No inventory records",
-                "",
-                "",
-                "",
-                "",
-                "",
-                "",
-                "",
-                "",
-                "",
+                pdf_cell(
+                    "No inventory records",
+                    pdf_cell_style
+                ),
+                "", "", "", "", "", "", "", "", ""
             ])
 
         stock_table = Table(
             stock_data,
             repeatRows=1,
             colWidths=[
-                35 * mm,
-                20 * mm,
-                25 * mm,
-                15 * mm,
-                15 * mm,
-                15 * mm,
-                12 * mm,
-                23 * mm,
-                23 * mm,
+                38 * mm,
                 22 * mm,
-            ]
+                30 * mm,
+                13 * mm,
+                13 * mm,
+                14 * mm,
+                10 * mm,
+                22 * mm,
+                22 * mm,
+                18 * mm,
+            ],
+            hAlign="LEFT",
         )
 
         stock_table.setStyle(
@@ -660,11 +799,49 @@ class InventoryPDFReportView(BaseInventoryReportView):
                     (-1, 0),
                     colors.white
                 ),
-                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("GRID", (0, 0), (-1, -1), 0.3, colors.grey),
-                ("FONTSIZE", (0, 0), (-1, -1), 7),
-                ("PADDING", (0, 0), (-1, -1), 4),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                (
+                    "FONTNAME",
+                    (0, 0),
+                    (-1, 0),
+                    "Helvetica-Bold"
+                ),
+                (
+                    "GRID",
+                    (0, 0),
+                    (-1, -1),
+                    0.3,
+                    colors.grey
+                ),
+                (
+                    "LEFTPADDING",
+                    (0, 0),
+                    (-1, -1),
+                    4
+                ),
+                (
+                    "RIGHTPADDING",
+                    (0, 0),
+                    (-1, -1),
+                    4
+                ),
+                (
+                    "TOPPADDING",
+                    (0, 0),
+                    (-1, -1),
+                    5
+                ),
+                (
+                    "BOTTOMPADDING",
+                    (0, 0),
+                    (-1, -1),
+                    5
+                ),
+                (
+                    "VALIGN",
+                    (0, 0),
+                    (-1, -1),
+                    "MIDDLE"
+                ),
                 (
                     "ROWBACKGROUNDS",
                     (0, 1),
@@ -679,7 +856,10 @@ class InventoryPDFReportView(BaseInventoryReportView):
 
         story.append(stock_table)
 
-        # Movement summary.
+        # ----------------------------------------------------
+        # STOCK MOVEMENT SUMMARY
+        # ----------------------------------------------------
+
         story.append(
             Paragraph(
                 "Stock Movement Summary",
@@ -688,21 +868,24 @@ class InventoryPDFReportView(BaseInventoryReportView):
         )
 
         movement_summary_data = [[
-            "Movement Type",
-            "Number of Movements",
-            "Total Quantity",
+            pdf_cell("Movement Type", pdf_header_style),
+            pdf_cell("Number of Movements", pdf_header_style),
+            pdf_cell("Total Quantity", pdf_header_style),
         ]]
 
         for item in report["movement_summary"]:
             movement_summary_data.append([
-                item["movement_type"],
+                pdf_cell(
+                    item["movement_type"],
+                    pdf_cell_style
+                ),
                 item["total_movements"],
                 item["total_quantity"] or 0,
             ])
 
         if len(movement_summary_data) == 1:
             movement_summary_data.append([
-                "No movements",
+                pdf_cell("No movements", pdf_cell_style),
                 0,
                 0,
             ])
@@ -731,16 +914,46 @@ class InventoryPDFReportView(BaseInventoryReportView):
                     (-1, 0),
                     colors.white
                 ),
-                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("GRID", (0, 0), (-1, -1), 0.4, colors.grey),
-                ("FONTSIZE", (0, 0), (-1, -1), 8),
-                ("PADDING", (0, 0), (-1, -1), 5),
+                (
+                    "FONTNAME",
+                    (0, 0),
+                    (-1, 0),
+                    "Helvetica-Bold"
+                ),
+                (
+                    "GRID",
+                    (0, 0),
+                    (-1, -1),
+                    0.4,
+                    colors.grey
+                ),
+                (
+                    "FONTSIZE",
+                    (0, 0),
+                    (-1, -1),
+                    8
+                ),
+                (
+                    "PADDING",
+                    (0, 0),
+                    (-1, -1),
+                    5
+                ),
+                (
+                    "VALIGN",
+                    (0, 0),
+                    (-1, -1),
+                    "MIDDLE"
+                ),
             ])
         )
 
         story.append(movement_summary_table)
 
-        # Movement details.
+        # ----------------------------------------------------
+        # STOCK MOVEMENT HISTORY
+        # ----------------------------------------------------
+
         story.append(
             Paragraph(
                 "Stock Movement History",
@@ -749,40 +962,49 @@ class InventoryPDFReportView(BaseInventoryReportView):
         )
 
         movement_data = [[
-            "Date",
-            "Product",
-            "Type",
-            "Quantity",
-            "Previous",
-            "New",
-            "Reference",
-            "Created By",
+            pdf_cell("Date", pdf_header_style),
+            pdf_cell("Product", pdf_header_style),
+            pdf_cell("Type", pdf_header_style),
+            pdf_cell("Quantity", pdf_header_style),
+            pdf_cell("Previous", pdf_header_style),
+            pdf_cell("New", pdf_header_style),
+            pdf_cell("Reference", pdf_header_style),
+            pdf_cell("Created By", pdf_header_style),
         ]]
 
         for movement in report["movements"]:
             movement_data.append([
-                timezone.localtime(
-                    movement.created_at
-                ).strftime("%Y-%m-%d %H:%M"),
-                str(movement.product.name),
-                movement.movement_type,
+                pdf_cell(
+                    timezone.localtime(
+                        movement.created_at
+                    ).strftime("%Y-%m-%d %H:%M"),
+                    pdf_small_style
+                ),
+                pdf_cell(
+                    movement.product.name,
+                    pdf_cell_style
+                ),
+                pdf_cell(
+                    movement.movement_type,
+                    pdf_cell_style
+                ),
                 movement.quantity,
                 movement.previous_quantity,
                 movement.new_quantity,
-                str(movement.reference or ""),
-                str(movement.created_by or ""),
+                pdf_cell(
+                    movement.reference or "",
+                    pdf_cell_style
+                ),
+                pdf_cell(
+                    movement.created_by or "",
+                    pdf_cell_style
+                ),
             ])
 
         if len(movement_data) == 1:
             movement_data.append([
-                "No movements",
-                "",
-                "",
-                "",
-                "",
-                "",
-                "",
-                "",
+                pdf_cell("No movements", pdf_cell_style),
+                "", "", "", "", "", "", ""
             ])
 
         movement_table = Table(
@@ -790,14 +1012,15 @@ class InventoryPDFReportView(BaseInventoryReportView):
             repeatRows=1,
             colWidths=[
                 30 * mm,
-                38 * mm,
-                22 * mm,
-                18 * mm,
-                18 * mm,
-                18 * mm,
-                35 * mm,
+                48 * mm,
+                20 * mm,
+                15 * mm,
+                17 * mm,
+                15 * mm,
+                32 * mm,
                 30 * mm,
-            ]
+            ],
+            hAlign="LEFT",
         )
 
         movement_table.setStyle(
@@ -814,15 +1037,66 @@ class InventoryPDFReportView(BaseInventoryReportView):
                     (-1, 0),
                     colors.white
                 ),
-                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("GRID", (0, 0), (-1, -1), 0.3, colors.grey),
-                ("FONTSIZE", (0, 0), (-1, -1), 7),
-                ("PADDING", (0, 0), (-1, -1), 4),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                (
+                    "FONTNAME",
+                    (0, 0),
+                    (-1, 0),
+                    "Helvetica-Bold"
+                ),
+                (
+                    "GRID",
+                    (0, 0),
+                    (-1, -1),
+                    0.3,
+                    colors.grey
+                ),
+                (
+                    "LEFTPADDING",
+                    (0, 0),
+                    (-1, -1),
+                    4
+                ),
+                (
+                    "RIGHTPADDING",
+                    (0, 0),
+                    (-1, -1),
+                    4
+                ),
+                (
+                    "TOPPADDING",
+                    (0, 0),
+                    (-1, -1),
+                    5
+                ),
+                (
+                    "BOTTOMPADDING",
+                    (0, 0),
+                    (-1, -1),
+                    5
+                ),
+                (
+                    "VALIGN",
+                    (0, 0),
+                    (-1, -1),
+                    "MIDDLE"
+                ),
+                (
+                    "ROWBACKGROUNDS",
+                    (0, 1),
+                    (-1, -1),
+                    [
+                        colors.white,
+                        colors.HexColor("#F2F6FA")
+                    ]
+                ),
             ])
         )
 
         story.append(movement_table)
+
+        # ----------------------------------------------------
+        # GENERATE PDF
+        # ----------------------------------------------------
 
         document.build(story)
 
@@ -891,12 +1165,14 @@ class InventoryExcelReportView(BaseInventoryReportView):
                 cell.font = header_font
                 cell.alignment = Alignment(
                     horizontal="center",
-                    vertical="center"
+                    vertical="center",
+                    wrap_text=True,
                 )
 
         def auto_width(sheet):
             for column in sheet.columns:
                 max_length = 0
+
                 column_letter = get_column_letter(
                     column[0].column
                 )
@@ -906,10 +1182,12 @@ class InventoryExcelReportView(BaseInventoryReportView):
                         value_length = len(
                             str(cell.value or "")
                         )
+
                         max_length = max(
                             max_length,
                             value_length
                         )
+
                     except Exception:
                         pass
 
@@ -1061,8 +1339,13 @@ class InventoryExcelReportView(BaseInventoryReportView):
         ):
             for cell in row:
                 cell.border = thin_border
+                cell.alignment = Alignment(
+                    vertical="top",
+                    wrap_text=True,
+                )
 
         auto_width(stock_sheet)
+
         stock_sheet.freeze_panes = "A2"
         stock_sheet.auto_filter.ref = (
             stock_sheet.dimensions
@@ -1118,8 +1401,13 @@ class InventoryExcelReportView(BaseInventoryReportView):
         ):
             for cell in row:
                 cell.border = thin_border
+                cell.alignment = Alignment(
+                    vertical="top",
+                    wrap_text=True,
+                )
 
         auto_width(movement_sheet)
+
         movement_sheet.freeze_panes = "A2"
         movement_sheet.auto_filter.ref = (
             movement_sheet.dimensions
