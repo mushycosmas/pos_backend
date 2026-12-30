@@ -1,4 +1,6 @@
+
 from django.db import transaction
+
 from rest_framework import status
 from rest_framework.decorators import action
 from rest_framework.permissions import AllowAny
@@ -6,9 +8,16 @@ from rest_framework.response import Response
 from rest_framework.viewsets import ModelViewSet
 
 from .models import Stock, StockMovement
+
 from .serializers import (
     StockSerializer,
     StockMovementSerializer,
+)
+
+from .inventory_reports import (
+    InventoryJSONReportView,
+    InventoryPDFReportView,
+    InventoryExcelReportView,
 )
 
 
@@ -74,12 +83,15 @@ class StockViewSet(ModelViewSet):
         stock = self.get_object()
 
         quantity = request.data.get("quantity")
+
         movement_type = str(
             request.data.get("type", "")
         ).upper()
+
         reason = str(
             request.data.get("reason", "")
         ).strip()
+
         reference = request.data.get("reference", "")
         notes = request.data.get("notes", "")
 
@@ -119,6 +131,7 @@ class StockViewSet(ModelViewSet):
             if movement_type == "ADD":
                 new_quantity = previous_quantity + quantity
                 movement_type_db = "IN"
+
             else:
                 if quantity > previous_quantity:
                     return Response(
@@ -135,6 +148,7 @@ class StockViewSet(ModelViewSet):
                 movement_type_db = "OUT"
 
             stock.quantity = new_quantity
+
             stock.save(update_fields=[
                 "quantity",
                 "last_updated",
@@ -199,3 +213,17 @@ class StockMovementViewSet(ModelViewSet):
             queryset = queryset.filter(branch_id=branch_id)
 
         return queryset
+
+
+# =====================================================
+# INVENTORY REPORT VIEWS
+# =====================================================
+
+# JSON inventory report:
+# GET /api/v1/inventory/reports/?branch=1
+
+# PDF inventory report:
+# GET /api/v1/inventory/reports/pdf/?branch=1
+
+# Excel inventory report:
+# GET /api/v1/inventory/reports/excel/?branch=1
