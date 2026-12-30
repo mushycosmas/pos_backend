@@ -1,10 +1,9 @@
 
 from io import BytesIO
 from datetime import datetime, time, timedelta
-from decimal import Decimal
 from xml.sax.saxutils import escape
 
-from django.db.models import Sum, Count, Q, F as models_f
+from django.db.models import Sum, Count, F as models_f
 from django.http import HttpResponse
 from django.utils import timezone
 
@@ -34,10 +33,8 @@ from reportlab.lib.units import mm
 from reportlab.platypus import (
     SimpleDocTemplate,
     Paragraph,
-    Spacer,
     Table,
     TableStyle,
-    PageBreak,
 )
 
 from .models import Stock, StockMovement
@@ -292,20 +289,12 @@ def get_product_sku(stock):
     ) or ""
 
 
-def get_product_cost(stock):
-    return getattr(
-        stock.product,
-        "cost_price",
-        Decimal("0.00")
-    ) or Decimal("0.00")
-
-
 def get_product_selling_price(stock):
     return getattr(
         stock.product,
         "selling_price",
-        Decimal("0.00")
-    ) or Decimal("0.00")
+        0
+    ) or 0
 
 
 def get_stock_status(stock):
@@ -333,14 +322,6 @@ def get_report_filename(extension):
 def pdf_cell(value, style=None):
     """
     Convert text into a wrapping PDF table cell.
-
-    Handles:
-        Long product names
-        Long SKUs
-        Long categories
-        Long references
-        Long usernames
-        Special HTML characters
     """
 
     if value is None:
@@ -417,7 +398,6 @@ class InventoryJSONReportView(BaseInventoryReportView):
                 "available_quantity": stock.available_quantity,
                 "min_quantity": stock.min_quantity,
                 "max_quantity": stock.max_quantity,
-                "cost_price": str(get_product_cost(stock)),
                 "selling_price": str(
                     get_product_selling_price(stock)
                 ),
@@ -721,7 +701,6 @@ class InventoryPDFReportView(BaseInventoryReportView):
             pdf_cell("Reserved", pdf_header_style),
             pdf_cell("Available", pdf_header_style),
             pdf_cell("Min", pdf_header_style),
-            pdf_cell("Cost Price", pdf_header_style),
             pdf_cell("Selling Price", pdf_header_style),
             pdf_cell("Status", pdf_header_style),
         ]]
@@ -745,10 +724,6 @@ class InventoryPDFReportView(BaseInventoryReportView):
                 stock.available_quantity,
                 stock.min_quantity,
                 pdf_cell(
-                    get_product_cost(stock),
-                    pdf_cell_style
-                ),
-                pdf_cell(
                     get_product_selling_price(stock),
                     pdf_cell_style
                 ),
@@ -764,23 +739,22 @@ class InventoryPDFReportView(BaseInventoryReportView):
                     "No inventory records",
                     pdf_cell_style
                 ),
-                "", "", "", "", "", "", "", "", ""
+                "", "", "", "", "", "", "", ""
             ])
 
         stock_table = Table(
             stock_data,
             repeatRows=1,
             colWidths=[
-                38 * mm,
-                22 * mm,
-                30 * mm,
-                13 * mm,
-                13 * mm,
-                14 * mm,
-                10 * mm,
-                22 * mm,
-                22 * mm,
-                18 * mm,
+                43 * mm,
+                25 * mm,
+                35 * mm,
+                15 * mm,
+                15 * mm,
+                16 * mm,
+                12 * mm,
+                25 * mm,
+                20 * mm,
             ],
             hAlign="LEFT",
         )
@@ -1107,8 +1081,9 @@ class InventoryPDFReportView(BaseInventoryReportView):
             content_type="application/pdf"
         )
 
+        # Display PDF in browser instead of forcing download.
         response["Content-Disposition"] = (
-            f'attachment; filename="{get_report_filename("pdf")}"'
+            f'inline; filename="{get_report_filename("pdf")}"'
         )
 
         return response
@@ -1295,9 +1270,7 @@ class InventoryExcelReportView(BaseInventoryReportView):
             "Available Quantity",
             "Minimum Quantity",
             "Maximum Quantity",
-            "Cost Price",
             "Selling Price",
-            "Stock Value",
             "Status",
             "Last Updated",
         ]
@@ -1306,12 +1279,7 @@ class InventoryExcelReportView(BaseInventoryReportView):
         style_header(stock_sheet)
 
         for stock in report["stocks"]:
-            cost_price = get_product_cost(stock)
             selling_price = get_product_selling_price(stock)
-
-            stock_value = (
-                Decimal(stock.quantity) * cost_price
-            )
 
             stock_sheet.append([
                 stock.id,
@@ -1324,9 +1292,7 @@ class InventoryExcelReportView(BaseInventoryReportView):
                 stock.available_quantity,
                 stock.min_quantity,
                 stock.max_quantity,
-                float(cost_price),
                 float(selling_price),
-                float(stock_value),
                 get_stock_status(stock),
                 timezone.localtime(
                     stock.last_updated
